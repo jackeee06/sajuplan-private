@@ -9,6 +9,8 @@ import { PushService } from '../../shared/push/push.service';
 const SETTLE_HIDDEN_TEST_ACCOUNTS = ['e2e_dual'];
 /** 정산 대상 최소 정산예상금액(원). 미만은 미정산으로 계속 쌓여 다음 달 이월. (2026-07-09 사장님 지시) */
 const SETTLE_MIN_AMOUNT = 10000;
+/** 자동 상계로 회수 잔액이 0 이 되어 닫힌 회수건 표식 — 무효화 때 이 표식인 것만 다시 연다. */
+const AUTO_RESOLVE_MEMO = '정산 자동 상계로 회수 완료';
 
 /**
  * sample/adm/settlement_list.php (메뉴 350450 "정산이력") 정확 매핑.
@@ -59,6 +61,7 @@ export interface SettlementRow {
   reply_fee: number;
   price: number;
   early_payout_total: number;
+  recovery_offset: number;
   wr_datetime: string | null;
   created_at: string;
   status: 'calculated' | 'paid' | 'voided';
@@ -113,8 +116,15 @@ export class SettlementsService {
     }
     if (memberId == null) throw new NotFoundException('상담사 회원을 찾을 수 없습니다.');
 
-    const title = '정산금이 입금되었습니다 💰';
-    const content = `${s.month} 정산금 ${Number(s.price).toLocaleString()}원이 등록하신 계좌로 입금 처리되었습니다.\n수익금 내역에서 확인해 주세요.`;
+    // [2026-12-08] 회수 상계가 있으면 실제 입금액(실지급 − 상계)으로 알린다.
+    const b = await this.payoutBreakdown(settlementId);
+    const title = b.send > 0 ? '정산금이 입금되었습니다 💰' : '정산이 처리되었습니다';
+    const content =
+      (b.send > 0
+        ? `${s.month} 정산금 ${b.send.toLocaleString()}원이 등록하신 계좌로 입금 처리되었습니다.`
+        : `${s.month} 정산금은 전액 지난 중복 지급분 차감에 쓰여 이번 입금액은 없습니다.`) +
+      this.offsetNote(b) +
+      '\n수익금 내역에서 확인해 주세요.';
 
     let viaPush = false;
     try {
@@ -126,7 +136,9 @@ export class SettlementsService {
       if (tokenRows.length > 0) {
         const r = await this.push.sendToTokens(tokenRows.map((t) => t.token), {
           title,
-          body: `${s.month} 정산금 ${Number(s.price).toLocaleString()}원이 입금 처리되었습니다.`,
+          body: b.send > 0
+            ? `${s.month} 정산금 ${b.send.toLocaleString()}원이 입금 처리되었습니다.`
+            : `${s.month} 정산금은 지난 중복 지급분 차감에 쓰였습니다.`,
           data: { type: 'settlement_paid', event_url: '/counselor/mypage/settlement/history' },
         });
         viaPush = r.ok && r.success > 0;
@@ -154,7 +166,7 @@ export class SettlementsService {
    *   2) 곧바로 markPaid (수익금 차감 + 지급완료 기록 + 선지급 settled 마킹 + 알림톡)
    * 이미 'paid' 면 중복 차단. 정산할 수익금이 0 이면 거부.
    */
-  async settleNow(memberId: number, month: string, adminId: number, silent = false) {
+  async settleNow(memberId: number, month: string, adminId: number, silent = false, backfill = false) {
     if (!/^\d{4}-\d{2}$/.test(month)) throw new BadRequestException('month=YYYY-MM');
 
     // [2026-06-14 사장님 지시] 진행 중인 이번 달/미래 달은 정산 불가.
@@ -191,8 +203,29 @@ export class SettlementsService {
       throw new BadRequestException('무효화된 정산입니다. 새로 생성이 필요합니다.');
     }
 
-    // 2) 즉시 지급완료 (차감 + is_settled + 선지급 settled + 알림톡[silent 아니면])
-    return this.markPaid(srows[0].id, adminId, silent);
+    // 2) 즉시 지급완료 (차감 + is_settled + 선지급 settled + 회수 상계[backfill 아니면] + 알림톡[silent 아니면])
+    return this.markPaid(srows[0].id, adminId, silent, backfill);
+  }
+
+  /**
+   * 회원별 남은 회수액(미해결 회수건의 원금 − 지금까지 상계한 합).
+   * [2026-12-08] 중복지급 회수는 따로 청구하지 않고 매달 실지급액에서 자동 상계한다.
+   */
+  private async recoveryRemainingByMember(): Promise<Map<number, number>> {
+    const rows = await this.sql<{ member_id: number; remaining: string }[]>`
+      SELECT r.member_id,
+             SUM(r.amount - COALESCE((SELECT SUM(o.amount) FROM settlement_recovery_offset o
+                                       WHERE o.recovery_id = r.id), 0))::text AS remaining
+        FROM settlement_recovery r
+       WHERE r.resolved_at IS NULL
+       GROUP BY r.member_id
+    `;
+    const map = new Map<number, number>();
+    for (const r of rows) {
+      const v = Math.max(0, Number(r.remaining));
+      if (v > 0) map.set(Number(r.member_id), v);
+    }
+    return map;
   }
 
   async findAll(filter: SettlementFilter) {
@@ -233,7 +266,7 @@ export class SettlementsService {
         s.id, s.no, s.member_id, s.mb_id, s.month, s.kind,
         s.price_free, s.price_paid, s.price_other, s.price_tot,
         s.vat_amount, s.withholding_tax, s.reply_fee, s.price,
-        s.early_payout_total,
+        s.early_payout_total, s.recovery_offset,
         s.wr_datetime, s.created_at,
         s.status, s.paid_at, s.paid_by_id,
         s.voided_at, s.voided_by_id, s.void_reason,
@@ -262,8 +295,10 @@ export class SettlementsService {
       total_vat: string;
       total_withholding: string;
       total_reply_fee: string;
+      total_offset: string;
     }[]>`
       SELECT
+        COALESCE(SUM(s.recovery_offset) FILTER (WHERE s.status = 'paid'), 0)::text AS total_offset,
         COALESCE(SUM(s.price), 0)::text AS total_price,
         COALESCE(SUM(s.price_tot), 0)::text AS total_price_tot,
         COALESCE(SUM(s.vat_amount), 0)::text AS total_vat,
@@ -285,6 +320,7 @@ export class SettlementsService {
         total_vat: Number(sumRows[0].total_vat),
         total_withholding: Number(sumRows[0].total_withholding),
         total_reply_fee: Number(sumRows[0].total_reply_fee),
+        total_offset: Number(sumRows[0].total_offset),
       },
     };
   }
@@ -316,10 +352,20 @@ export class SettlementsService {
       bank_name: string | null;
       bank_holder: string | null;
       bank_account: string | null;
+      sm_price_tot: number | null;
+      sm_early: number | null;
+      sm_withholding: number | null;
+      sm_payout: number | null;
+      sm_offset: number | null;
     }[]>`
       SELECT
         m.id AS member_id, m.mb_id, m.name, m.nickname,
         m.bank_name, m.bank_holder, m.bank_account,
+        sm.price_tot AS sm_price_tot,
+        sm.early_payout_total AS sm_early,
+        sm.withholding_tax AS sm_withholding,
+        COALESCE(sm.final_payout_amount, sm.price) AS sm_payout,
+        sm.recovery_offset AS sm_offset,
         COALESCE((
           SELECT SUM(ph.earn_point) - SUM(ph.use_point)
             FROM point_history ph
@@ -342,13 +388,33 @@ export class SettlementsService {
       WHERE m.role = 'counselor' AND m.left_at IS NULL
     `;
 
+    const recoveryMap = await this.recoveryRemainingByMember();
+
     const items = rows
       .map((r) => {
-        const settleAmount = Math.max(0, Number(r.settle_amount));
-        const early = Number(r.early_payout);
-        const net = Math.max(0, settleAmount - early);
-        const withholding = Math.floor(net * 0.033);
-        const price = net - withholding;
+        const paid = r.existing_status === 'paid';
+        let settleAmount: number;
+        let early: number;
+        let withholding: number;
+        let price: number;
+        let offset: number;
+        if (paid) {
+          // [2026-12-08] 지급완료 행은 다시 계산하면 이미 정산된 수익금이라 0 이 나온다 →
+          //   정산 당시 기록된 값을 그대로 보여 줘야 「보낸 돈」 합계가 맞는다.
+          settleAmount = Math.max(0, Number(r.sm_price_tot ?? 0));
+          early = Number(r.sm_early ?? 0);
+          withholding = Number(r.sm_withholding ?? 0);
+          price = Number(r.sm_payout ?? 0);
+          offset = Number(r.sm_offset ?? 0);
+        } else {
+          settleAmount = Math.max(0, Number(r.settle_amount));
+          early = Number(r.early_payout);
+          const net = Math.max(0, settleAmount - early);
+          withholding = Math.floor(net * 0.033);
+          price = net - withholding;
+          // 회수 자동 상계 예정액 — [정산하기] 때 markPaid 가 같은 규칙(min(실지급, 남은 회수액))으로 실제 상계.
+          offset = Math.min(price, recoveryMap.get(Number(r.member_id)) ?? 0);
+        }
         return {
           member_id: r.member_id,
           mb_id: r.mb_id,
@@ -358,6 +424,9 @@ export class SettlementsService {
           early_payout_total: early,        // 선지급 당겨감
           withholding_tax: withholding,     // 원천세 3.3%
           price,                            // 실지급액
+          recovery_offset: offset,          // 회수 상계(중복지급 환수분 차감)
+          send_amount: price - offset,      // 실제 통장 송금액
+          recovery_remaining: recoveryMap.get(Number(r.member_id)) ?? 0, // 지금 남은 회수액(상계 전)
           status: r.existing_status ?? 'pending', // 정산 row 없으면 pending(미정산)
           settlement_id: r.settlement_id,
           voided_at: r.voided_at,
@@ -379,15 +448,26 @@ export class SettlementsService {
       })
       .sort((a, b) => b.settle_amount - a.settle_amount);
 
+    // 무효 행은 지급 대상이 아니라 합계에서 뺀다(표에는 남아 재정산 버튼을 보여 줌).
+    const live = items.filter((x) => x.status !== 'voided');
+    const paidItems = live.filter((x) => x.status === 'paid');
+    const unpaidItems = live.filter((x) => x.status !== 'paid');
+    const sum = (arr: typeof items, f: (x: (typeof items)[number]) => number) => arr.reduce((s, x) => s + f(x), 0);
     return {
       month,
       items,
       summary: {
         count: items.length,
-        total_settle: items.reduce((s, x) => s + x.settle_amount, 0),
-        total_early_payout: items.reduce((s, x) => s + x.early_payout_total, 0),
-        total_withholding: items.reduce((s, x) => s + x.withholding_tax, 0),
-        total_price: items.reduce((s, x) => s + x.price, 0),
+        total_settle: sum(live, (x) => x.settle_amount),
+        total_early_payout: sum(live, (x) => x.early_payout_total),
+        total_withholding: sum(live, (x) => x.withholding_tax),
+        total_price: sum(live, (x) => x.price),
+        total_offset: sum(live, (x) => x.recovery_offset),     // 회수 상계 합
+        total_send: sum(live, (x) => x.send_amount),           // 이번 달 통장으로 나갈 총액
+        sent_count: paidItems.length,                          // 보냄(정산하기 누른 사람)
+        sent_amount: sum(paidItems, (x) => x.send_amount),
+        remaining_count: unpaidItems.length,                   // 남음(아직 안 보낸 사람)
+        remaining_amount: sum(unpaidItems, (x) => x.send_amount),
       },
     };
   }
@@ -411,20 +491,33 @@ export class SettlementsService {
       bank_name: string | null;
       bank_holder: string | null;
       bank_account: string | null;
+      offset_total: number;
     }[]>`
       SELECT r.id, r.member_id, m.mb_id, COALESCE(m.name, m.nickname) AS name,
              r.amount, r.reason, r.origin_month, r.created_at,
-             m.bank_name, m.bank_holder, m.bank_account
+             m.bank_name, m.bank_holder, m.bank_account,
+             COALESCE((SELECT SUM(o.amount) FROM settlement_recovery_offset o WHERE o.recovery_id = r.id), 0)::int
+               AS offset_total
         FROM settlement_recovery r
         JOIN member m ON m.id = r.member_id
        WHERE r.resolved_at IS NULL
-       ORDER BY r.amount DESC
     `;
+    // [2026-12-08] 남은 회수액 = 원금 − 지금까지 정산에서 자동 상계한 합. 0 이 되면 markPaid 가 자동으로 닫는다.
+    const items = rows
+      .map((x) => ({
+        ...x,
+        amount: Number(x.amount),
+        offset_total: Number(x.offset_total),
+        remaining: Math.max(0, Number(x.amount) - Number(x.offset_total)),
+      }))
+      .sort((a, b) => b.remaining - a.remaining);
     return {
-      items: rows,
+      items,
       summary: {
-        count: rows.length,
-        total_amount: rows.reduce((s, x) => s + Number(x.amount), 0),
+        count: items.length,
+        total_amount: items.reduce((s, x) => s + x.amount, 0),
+        total_offset: items.reduce((s, x) => s + x.offset_total, 0),
+        total_remaining: items.reduce((s, x) => s + x.remaining, 0),
       },
     };
   }
@@ -456,18 +549,24 @@ export class SettlementsService {
    *     상담사 earning 에서는 원금 전체가 빠진다).
    *   - 정산 대상 earning 이력(전달 말일까지 미정산분)을 is_settled=true 로 마킹 → 다음 정산 중복 방지.
    *   - 미정산 선지급(payout) 도 settled_at 마킹.
+   *   - [2026-12-08] 회수 자동 상계: 미해결 중복지급 회수건이 있으면 실지급액에서 남은 회수액만큼
+   *     settlement_recovery_offset 에 기록하고(먼저 생긴 회수건부터), 0 이 된 회수건은 자동으로 닫는다.
+   *     상담사 수익금(earning)은 건드리지 않는다. 실제 송금액 = 실지급액 − recovery_offset.
+   *     backfill=true(이미 밖에서 전액 송금한 정산을 사후 기록)일 때는 상계하지 않는다.
    *   status 'calculated' → 'paid' 단방향. voided 는 마킹 불가.
    */
-  async markPaid(id: number, adminId: number, silent = false) {
+  async markPaid(id: number, adminId: number, silent = false, backfill = false) {
     const result = await this.sql.begin(async (tx) => {
       const rows = await tx<{
         member_id: number | null;
         mb_id: string | null;
         month: string;
         price_tot: number;
+        payout: number | null;
         status: string;
       }[]>`
-        SELECT member_id, mb_id, month, price_tot, status
+        SELECT member_id, mb_id, month, price_tot,
+               COALESCE(final_payout_amount, price) AS payout, status
           FROM settlement_monthly WHERE id = ${id} FOR UPDATE
       `;
       if (rows.length === 0) throw new NotFoundException('정산 row 가 없습니다.');
@@ -535,22 +634,97 @@ export class SettlementsService {
         `;
       }
 
+      // 회수 자동 상계 — 실지급액 한도 안에서, 먼저 생긴 미해결 회수건부터 남은 금액만큼.
+      let offsetTotal = 0;
+      const payout = Math.max(0, Number(row.payout ?? 0));
+      if (!backfill && memberId !== null && payout > 0) {
+        const recs = await tx<{ id: number; amount: number; offset_sum: string }[]>`
+          SELECT r.id, r.amount,
+                 COALESCE((SELECT SUM(o.amount) FROM settlement_recovery_offset o WHERE o.recovery_id = r.id), 0)::text
+                   AS offset_sum
+            FROM settlement_recovery r
+           WHERE r.member_id = ${memberId} AND r.resolved_at IS NULL
+           ORDER BY r.id
+           FOR UPDATE OF r
+        `;
+        let left = payout;
+        for (const rec of recs) {
+          if (left <= 0) break;
+          const remaining = Math.max(0, Number(rec.amount) - Number(rec.offset_sum));
+          const take = Math.min(left, remaining);
+          if (take > 0) {
+            await tx`
+              INSERT INTO settlement_recovery_offset (recovery_id, settlement_id, member_id, amount)
+              VALUES (${rec.id}, ${id}, ${memberId}, ${take})
+            `;
+            left -= take;
+            offsetTotal += take;
+          }
+          if (remaining - take <= 0) {
+            await tx`
+              UPDATE settlement_recovery
+                 SET resolved_at = now(), resolved_by = ${adminId}, resolved_memo = ${AUTO_RESOLVE_MEMO}
+               WHERE id = ${rec.id} AND resolved_at IS NULL
+            `;
+          }
+        }
+      }
+
       await tx`
         UPDATE settlement_monthly
-           SET status = 'paid', paid_at = NOW(), paid_by_id = ${adminId}
+           SET status = 'paid', paid_at = NOW(), paid_by_id = ${adminId}, recovery_offset = ${offsetTotal}
          WHERE id = ${id}
       `;
-      return { memberId, settleAmount };
+      return { memberId, settleAmount, offsetTotal, payout };
     });
 
-    this.logger.log(`[markPaid] id=${id} member=${result.memberId} earning차감=${result.settleAmount} admin=${adminId}`);
+    this.logger.log(
+      `[markPaid] id=${id} member=${result.memberId} earning차감=${result.settleAmount} ` +
+      `실지급=${result.payout} 회수상계=${result.offsetTotal} backfill=${backfill} admin=${adminId}`,
+    );
     // 상담사에게 정산완료 알림톡 (실패해도 본 작업 안 막음 — void)
     //   [2026-09-09] silent=true 면 알림톡 생략 — 과거 미클릭 누적분을 조용히 정합화할 때 사용
     //   (중복/누적 금액이 상담사에게 잘못 발송되는 것 방지).
     if (!silent) void this.notifySettlementComplete(id).catch((e) => {
       this.logger.warn(`[notifySettlementComplete] id=${id}: ${e instanceof Error ? e.message : String(e)}`);
     });
-    return { ok: true, id, status: 'paid' };
+    return {
+      ok: true,
+      id,
+      status: 'paid',
+      payout: result.payout,
+      recovery_offset: result.offsetTotal,
+      send_amount: result.payout - result.offsetTotal,
+    };
+  }
+
+  /** 정산 1건의 실지급액 · 회수 상계 · 실제 송금액 · (그 회원의) 남은 회수액. 알림 문구용. */
+  private async payoutBreakdown(settlementId: number) {
+    const rows = await this.sql<{ member_id: number | null; payout: number; recovery_offset: number; remaining: string }[]>`
+      SELECT s.member_id,
+             COALESCE(s.final_payout_amount, s.price) AS payout,
+             s.recovery_offset,
+             COALESCE((
+               SELECT SUM(r.amount - COALESCE((SELECT SUM(o.amount) FROM settlement_recovery_offset o
+                                                WHERE o.recovery_id = r.id), 0))
+                 FROM settlement_recovery r
+                WHERE r.member_id = s.member_id AND r.resolved_at IS NULL
+             ), 0)::text AS remaining
+        FROM settlement_monthly s WHERE s.id = ${settlementId} LIMIT 1
+    `;
+    const r = rows[0];
+    const payout = Number(r?.payout ?? 0);
+    const offset = Number(r?.recovery_offset ?? 0);
+    return { payout, offset, send: payout - offset, remaining: Math.max(0, Number(r?.remaining ?? 0)) };
+  }
+
+  /** 상계가 있으면 붙이는 설명 한 줄(알림함·푸시 공용). */
+  private offsetNote(b: { offset: number; remaining: number }): string {
+    if (b.offset <= 0) return '';
+    return (
+      `\n지난 중복 지급분 ${b.offset.toLocaleString()}원이 이번 정산금에서 차감되었습니다.` +
+      (b.remaining > 0 ? ` (남은 차감 금액 ${b.remaining.toLocaleString()}원)` : ' (차감이 모두 끝났습니다)')
+    );
   }
 
   /** 정산 가능한 마지막 달(KST 전월) 'YYYY-MM'. 이번 달/미래 달은 마감 전이라 정산 불가.
@@ -595,6 +769,11 @@ export class SettlementsService {
     const r = rows[0];
     if (!r) return;
     const displayName = (r.nickname || r.name || '상담사').trim();
+    // [2026-12-08] 회수 상계가 있으면 실제 송금액(실지급 − 상계)으로 알리고, 상계 설명을 덧붙인다.
+    //   알림톡 템플릿은 문구 고정(BizM 검수)이라 변수 '실지급액'에 실제 송금액만 넣고,
+    //   송금액이 0원(전액 상계)이면 "0원 입금" 오해를 막기 위해 알림톡은 보내지 않는다(알림함에만 설명).
+    const b = await this.payoutBreakdown(id);
+    const sendAlimtalk = !!r.phone && b.send > 0;
 
     // 알림함 기록 (종모양) — phone 없어도 내역은 남김
     if (r.member_id) {
@@ -602,9 +781,12 @@ export class SettlementsService {
         memberId: r.member_id,
         code: 'settlement',
         title: '정산이 완료되었습니다',
-        content: `${r.month} 정산 실지급액 ${r.price.toLocaleString()}원이 처리되었습니다.`,
+        content:
+          (b.offset > 0
+            ? `${r.month} 정산 실지급액 ${b.payout.toLocaleString()}원 중 실제 입금액은 ${b.send.toLocaleString()}원입니다.`
+            : `${r.month} 정산 실지급액 ${b.payout.toLocaleString()}원이 처리되었습니다.`) + this.offsetNote(b),
         linkUrl: '/counselor/mypage/settlement/history',
-        viaAlimtalk: !!r.phone,
+        viaAlimtalk: sendAlimtalk,
       });
     }
 
@@ -612,10 +794,14 @@ export class SettlementsService {
       this.logger.warn(`[notifySettlementComplete] phone 없음 id=${id} mb_id=${r.mb_id}`);
       return;
     }
+    if (!sendAlimtalk) {
+      this.logger.log(`[notifySettlementComplete] 전액 상계(송금 0원) → 알림톡 생략 id=${id}`);
+      return;
+    }
     await this.sms.sendAlimtalkByCode(
       'settlement_complete',
       r.phone,
-      { 상담사명: displayName, 정산월: r.month, 실지급액: r.price.toLocaleString() },
+      { 상담사명: displayName, 정산월: r.month, 실지급액: b.send.toLocaleString() },
       '정산 완료 안내',
     );
   }
@@ -701,9 +887,25 @@ export class SettlementsService {
         this.logger.log(`[markVoided] id=${id} member=${memberId} 수익금복구=${settleAmount} admin=${adminId}`);
       }
 
+      // [2026-12-08] 이 정산에서 한 회수 상계를 되돌린다 — 상계 기록 삭제, 그 상계로 자동 종료된 회수건은 다시 연다.
+      if (row.status === 'paid') {
+        const undone = await tx<{ recovery_id: number }[]>`
+          DELETE FROM settlement_recovery_offset WHERE settlement_id = ${id} RETURNING recovery_id
+        `;
+        const recIds = [...new Set(undone.map((u) => Number(u.recovery_id)))];
+        if (recIds.length > 0) {
+          await tx`
+            UPDATE settlement_recovery
+               SET resolved_at = NULL, resolved_by = NULL, resolved_memo = NULL
+             WHERE id = ANY(${recIds}::int[]) AND resolved_memo = ${AUTO_RESOLVE_MEMO}
+          `;
+          this.logger.log(`[markVoided] id=${id} 회수상계 되돌림 recovery=${recIds.join(',')}`);
+        }
+      }
+
       await tx`
         UPDATE settlement_monthly
-           SET status = 'voided',
+           SET status = 'voided', recovery_offset = 0,
                voided_at = NOW(),
                voided_by_id = ${adminId},
                void_reason = ${trimmedReason}

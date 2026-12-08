@@ -56,12 +56,14 @@ export class SettlementsController {
     @Query('month') month: string | undefined,
     @Query('silent') silent: string | undefined,
     @Req() req: AuthedRequest,
+    @Query('backfill') backfill?: string,
   ) {
     const m = month && /^\d{4}-\d{2}$/.test(month)
       ? month
       : this.settlementsService.currentMonthKst();
     // silent=true → 정산완료 알림톡 생략(과거 누적분 조용히 정합화용)
-    return this.settlementsService.settleNow(memberId, m, req.admin.sub, silent === 'true');
+    // backfill=true → 이미 밖에서 전액 송금한 정산을 사후 기록 — 회수 자동 상계를 하지 않는다(2026-12-08)
+    return this.settlementsService.settleNow(memberId, m, req.admin.sub, silent === 'true', backfill === 'true');
   }
 
   /** 정산 지급완료 마킹 — 사장님 통장 송금 후. */

@@ -40,6 +40,7 @@ interface HistItem {
   withholding_tax: number
   price: number
   early_payout_total: number
+  recovery_offset: number
   status: 'calculated' | 'paid' | 'voided'
   paid_at: string | null
   voided_at: string | null
@@ -54,7 +55,7 @@ interface HistResp {
   total: number
   page: number
   limit: number
-  summary: { total_price: number; total_price_tot: number; total_withholding: number }
+  summary: { total_price: number; total_price_tot: number; total_withholding: number; total_offset?: number }
 }
 
 interface PrevItem {
@@ -66,6 +67,9 @@ interface PrevItem {
   early_payout_total: number
   withholding_tax: number
   price: number
+  recovery_offset: number // 회수 상계(중복지급 환수분 자동 차감)
+  send_amount: number // 실제 통장 송금액 = 실지급 − 상계
+  recovery_remaining: number // 이 사람의 남은 회수액(상계 전)
   status: 'calculated' | 'paid' | 'voided' | 'pending'
   settlement_id: number | null
   voided_at: string | null
@@ -84,16 +88,24 @@ interface PrevResp {
     total_early_payout: number
     total_withholding: number
     total_price: number
+    total_offset: number
+    total_send: number
+    sent_count: number
+    sent_amount: number
+    remaining_count: number
+    remaining_amount: number
   }
 }
 
-/** 중복지급 환수(회수) 대상 — 정산 미리보기 상단 패널 */
+/** 중복지급 환수(회수) 대상 — 정산 미리보기 하단 패널 */
 interface RecoveryItem {
   id: number
   member_id: number
   mb_id: string | null
   name: string | null
-  amount: number
+  amount: number // 원래 회수액
+  offset_total: number // 지금까지 정산에서 자동 상계한 합
+  remaining: number // 남은 회수액
   reason: string | null
   origin_month: string | null
   bank_name: string | null
@@ -102,7 +114,7 @@ interface RecoveryItem {
 }
 interface RecoveryResp {
   items: RecoveryItem[]
-  summary: { count: number; total_amount: number }
+  summary: { count: number; total_amount: number; total_offset: number; total_remaining: number }
 }
 
 /** 두 모드를 한 테이블로 그리기 위한 공통 행 뷰모델 */
@@ -116,6 +128,9 @@ interface RowVM {
   early: number // 선지급 당겨감
   withholding: number
   price: number // 실지급
+  offset: number // 회수 상계
+  send: number // 실제 송금액
+  recoveryRemaining: number // 남은 회수액(상계 전, 미리보기만)
   status: 'calculated' | 'paid' | 'voided' | 'pending'
   settlementId: number | null
   voidReason?: string | null
@@ -203,16 +218,24 @@ export default function SettlementList() {
     setFilter({ stx: '', fr_date: '', to_date: '', page: 1 })
   }
 
+  // [정산하기] 확인창 문구 — 회수 상계가 있으면 실제 송금액을 크게 보여 준다(2026-12-08).
+  const settleConfirmText = (vm: RowVM) =>
+    `[${vm.mb_id} / ${vm.month}] 정산하기\n\n` +
+    `정산예상금액 ${vm.settle.toLocaleString()}원\n` +
+    (vm.early > 0 ? `선지급 차감 -${vm.early.toLocaleString()}원\n` : '') +
+    `원천세(3.3%) -${vm.withholding.toLocaleString()}원\n` +
+    `실지급액 ${vm.price.toLocaleString()}원\n` +
+    (vm.offset > 0
+      ? `회수 상계(중복지급 환수) -${vm.offset.toLocaleString()}원\n` +
+        `▶ 실제 송금액 ${vm.send.toLocaleString()}원${vm.send === 0 ? ' (송금 없음)' : ''}\n`
+      : '') +
+    (vm.offset > 0 ? '\n송금(또는 송금 없음)을 확인하셨나요?' : '\n통장 송금을 완료하셨나요?') +
+    '\n→ 확인 시 상담사 수익금에서 정산예상금액이 차감되고 지급완료로 기록됩니다.' +
+    (vm.offset > 0 ? '\n→ 남은 회수액도 상계한 만큼 자동으로 줄어듭니다.' : '')
+
   const onMarkPaid = async (vm: RowVM) => {
     if (!vm.settlementId) return
-    const ok = window.confirm(
-      `[${vm.mb_id} / ${vm.month}] 정산하기\n\n` +
-        `정산예상금액 ${vm.settle.toLocaleString()}원\n` +
-        (vm.early > 0 ? `선지급 차감 -${vm.early.toLocaleString()}원\n` : '') +
-        `원천세(3.3%) -${vm.withholding.toLocaleString()}원\n` +
-        `실지급액 ${vm.price.toLocaleString()}원\n\n` +
-        '통장 송금을 완료하셨나요?\n→ 확인 시 상담사 수익금에서 정산예상금액이 차감되고 지급완료로 기록됩니다.',
-    )
+    const ok = window.confirm(settleConfirmText(vm))
     if (!ok) return
     try {
       await api(`/admin/settlements/${vm.settlementId}/mark-paid`, { method: 'PATCH' })
@@ -226,7 +249,8 @@ export default function SettlementList() {
   const onResolveRecovery = async (r: RecoveryItem) => {
     const ok = window.confirm(
       `[${r.name ?? ''} / ${r.mb_id ?? ''}] 회수완료 처리\n\n` +
-        `받아낼 금액 ${r.amount.toLocaleString()}원을 회수(상쇄/협의) 완료로 표시합니다.\n` +
+        `남은 금액 ${(r.remaining ?? r.amount).toLocaleString()}원을 따로 돌려받아 끝난 것으로 표시합니다.\n` +
+        '(앞으로 정산에서 더 차감하지 않습니다)\n' +
         '→ 회수 대상 목록에서 사라집니다. 계속할까요?',
     )
     if (!ok) return
@@ -245,14 +269,7 @@ export default function SettlementList() {
   // 미리보기에서 회원 1명 즉시 정산 (생성 + 차감 + 지급완료 한 번에)
   const onSettleNow = async (vm: RowVM) => {
     if (!vm.member_id) return
-    const ok = window.confirm(
-      `[${vm.mb_id} / ${vm.month}] 정산하기\n\n` +
-        `정산예상금액 ${vm.settle.toLocaleString()}원\n` +
-        (vm.early > 0 ? `선지급 차감 -${vm.early.toLocaleString()}원\n` : '') +
-        `원천세(3.3%) -${vm.withholding.toLocaleString()}원\n` +
-        `실지급액 ${vm.price.toLocaleString()}원\n\n` +
-        '통장 송금을 완료하셨나요?\n→ 확인 시 상담사 수익금에서 정산예상금액이 차감되고 지급완료로 기록됩니다.',
-    )
+    const ok = window.confirm(settleConfirmText(vm))
     if (!ok) return
     try {
       await api(`/admin/settlements/${vm.member_id}/settle-now?month=${vm.month}`, { method: 'POST' })
@@ -267,7 +284,10 @@ export default function SettlementList() {
     if (!vm.settlementId) return
     const ok = window.confirm(
       `[${vm.mb_id} / ${vm.month}] 정산완료 알리기\n\n` +
-        `상담사에게 "정산금 ${vm.price.toLocaleString()}원 입금 완료" 알림(인앱 + 푸시)을 보냅니다.\n` +
+        (vm.send > 0
+          ? `상담사에게 "정산금 ${vm.send.toLocaleString()}원 입금 완료" 알림(인앱 + 푸시)을 보냅니다.\n`
+          : '상담사에게 "이번 정산금은 중복지급분 차감에 쓰여 입금액 없음" 알림(인앱 + 푸시)을 보냅니다.\n') +
+        (vm.offset > 0 ? `(회수 상계 ${vm.offset.toLocaleString()}원 안내가 함께 나갑니다)\n` : '') +
         '통장 송금을 완료하셨나요?',
     )
     if (!ok) return
@@ -291,6 +311,9 @@ export default function SettlementList() {
           early: p.early_payout_total,
           withholding: p.withholding_tax,
           price: p.price,
+          offset: p.recovery_offset ?? 0,
+          send: p.send_amount ?? p.price,
+          recoveryRemaining: p.recovery_remaining ?? 0,
           status: p.status,
           settlementId: p.settlement_id,
           voidReason: p.void_reason,
@@ -310,6 +333,9 @@ export default function SettlementList() {
           early: h.early_payout_total,
           withholding: h.withholding_tax,
           price: h.price,
+          offset: h.status === 'paid' ? h.recovery_offset ?? 0 : 0,
+          send: h.price - (h.status === 'paid' ? h.recovery_offset ?? 0 : 0),
+          recoveryRemaining: 0,
           status: h.status,
           settlementId: h.id,
           voidReason: h.void_reason,
@@ -378,7 +404,31 @@ export default function SettlementList() {
             <SumPill label="선지급 차감" amount={prev.summary.total_early_payout} />
           )}
           <SumPill label="원천세(3.3%)" amount={prev.summary.total_withholding} />
-          <SumPill label="실지급 합계" amount={prev.summary.total_price} highlight />
+          <SumPill label="실지급 합계" amount={prev.summary.total_price} />
+          {(prev.summary.total_offset ?? 0) > 0 && (
+            <SumPill label="회수 상계" amount={-prev.summary.total_offset} tone="rose" />
+          )}
+          <SumPill label="이번 달 송금 총액" amount={prev.summary.total_send ?? prev.summary.total_price} highlight />
+        </div>
+      )}
+      {/* 보냄 / 남음 — [정산하기]를 누를 때마다 바로 바뀐다(계산기 없이 어디까지 보냈는지 확인). 2026-12-08 */}
+      {mode === 'preview' && prev && prev.summary.sent_count !== undefined && (
+        <div className="flex flex-wrap items-center gap-2" data-testid="settle-progress">
+          <ProgressPill
+            label="보냄"
+            count={prev.summary.sent_count}
+            amount={prev.summary.sent_amount}
+            tone="emerald"
+          />
+          <ProgressPill
+            label="남음"
+            count={prev.summary.remaining_count}
+            amount={prev.summary.remaining_amount}
+            tone={prev.summary.remaining_count > 0 ? 'amber' : 'gray'}
+          />
+          {prev.summary.remaining_count === 0 && prev.summary.sent_count > 0 && (
+            <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">✓ 이번 달 정산을 모두 마쳤습니다</span>
+          )}
         </div>
       )}
       {mode === 'history' && hist && (
@@ -388,6 +438,9 @@ export default function SettlementList() {
           <SumPill label="정산예상금액" amount={hist.summary.total_price_tot} />
           <SumPill label="원천세(3.3%)" amount={hist.summary.total_withholding} />
           <SumPill label="실지급액" amount={hist.summary.total_price} highlight />
+          {(hist.summary.total_offset ?? 0) > 0 && (
+            <SumPill label="회수 상계" amount={-(hist.summary.total_offset ?? 0)} tone="rose" />
+          )}
         </div>
       )}
 
@@ -435,7 +488,8 @@ export default function SettlementList() {
       ) : (
         <div className="w-fit max-w-[560px] text-xs text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/40 border border-gray-100 dark:border-gray-700 rounded-lg px-3 py-2 leading-relaxed">
           ⓘ 실지급 = (정산예상 − 선지급) × (1 − 원천세 3.3%) · <b>1만원 이상</b>만 표시(미만 이월)
-          <br /><b>[정산하기]</b> = 수익금 차감 + 지급완료 → 통장 송금 → <b>[정산완료 알리기]</b>로 상담사 알림
+          <br /><b>송금액</b> = 실지급 − 회수 상계(중복지급 환수분을 남은 금액이 0원이 될 때까지 자동 차감)
+          <br />통장 송금 → 바로 그 줄의 <b>[정산하기]</b> → <b>[정산완료 알리기]</b>로 상담사 알림
         </div>
       )}
 
@@ -453,15 +507,17 @@ export default function SettlementList() {
           <Th align="right">선지급(당겨감)</Th>
           <Th align="right">원천세</Th>
           <Th align="right">실지급액</Th>
+          <Th align="right">회수 상계</Th>
+          <Th align="right">송금액</Th>
           <Th align="center">상태</Th>
           <Th align="left">은행 / 계좌</Th>
           <Th align="center">액션</Th>
         </THead>
         <TBody>
           {loading && rows.length === 0 ? (
-            <EmptyRow colSpan={10} loading />
+            <EmptyRow colSpan={12} loading />
           ) : rows.length === 0 ? (
-            <EmptyRow colSpan={10} />
+            <EmptyRow colSpan={12} />
           ) : (
             rows.map((vm) => (
               <Tr key={vm.key}>
@@ -485,8 +541,26 @@ export default function SettlementList() {
                   )}
                 </Td>
                 <Td align="right"><NumCell value={vm.withholding} /></Td>
-                <Td align="right" className="font-bold text-brand-700 dark:text-brand-300 tabular-nums">
+                <Td align="right" className="text-gray-700 dark:text-gray-200 tabular-nums">
                   {vm.price.toLocaleString()}
+                </Td>
+                <Td align="right">
+                  {vm.offset > 0 ? (
+                    <span
+                      className="text-rose-600 dark:text-rose-400 tabular-nums font-medium"
+                      title={vm.recoveryRemaining > 0 ? `상계 전 남은 회수액 ${vm.recoveryRemaining.toLocaleString()}원` : undefined}
+                    >
+                      -{vm.offset.toLocaleString()}
+                    </span>
+                  ) : (
+                    <span className="text-gray-300">-</span>
+                  )}
+                </Td>
+                <Td align="right" className="font-bold text-brand-700 dark:text-brand-300 tabular-nums whitespace-nowrap">
+                  {vm.send.toLocaleString()}
+                  {vm.offset > 0 && vm.send === 0 && (
+                    <span className="ml-1 text-[10px] font-medium text-rose-500">송금 없음</span>
+                  )}
                 </Td>
                 <Td align="center">
                   <StatusChip
@@ -551,6 +625,44 @@ export default function SettlementList() {
               </Tr>
             ))
           )}
+          {/* 합계 줄 — 표를 내려 읽다가 마지막에 바로 총액이 보이게(2026-12-08 사장님 요청: 계산기 없이).
+              미리보기는 무효 행을 뺀 지급 대상 합계, 이력은 검색 조건 전체 합계. */}
+          {rows.length > 0 && (mode === 'preview' ? prev : hist) && (
+            <tr className="bg-gray-50 dark:bg-gray-800/60 border-t-2 border-gray-300 dark:border-gray-600" data-testid="settle-total-row">
+              <td colSpan={3} className="px-3 py-2.5 text-sm font-bold text-gray-800 dark:text-gray-100 whitespace-nowrap">
+                합계 {mode === 'preview' ? `${prev!.summary.count}명` : `${hist!.total}건`}
+              </td>
+              <td className="px-3 py-2.5 text-right text-sm font-bold tabular-nums text-gray-800 dark:text-gray-100">
+                {(mode === 'preview' ? prev!.summary.total_settle : hist!.summary.total_price_tot).toLocaleString()}
+              </td>
+              <td className="px-3 py-2.5 text-right text-sm tabular-nums text-rose-600">
+                {mode === 'preview' && prev!.summary.total_early_payout > 0
+                  ? `-${prev!.summary.total_early_payout.toLocaleString()}`
+                  : <span className="text-gray-300">-</span>}
+              </td>
+              <td className="px-3 py-2.5 text-right text-sm font-semibold tabular-nums text-gray-700 dark:text-gray-200">
+                {(mode === 'preview' ? prev!.summary.total_withholding : hist!.summary.total_withholding).toLocaleString()}
+              </td>
+              <td className="px-3 py-2.5 text-right text-sm font-semibold tabular-nums text-gray-700 dark:text-gray-200">
+                {(mode === 'preview' ? prev!.summary.total_price : hist!.summary.total_price).toLocaleString()}
+              </td>
+              <td className="px-3 py-2.5 text-right text-sm font-semibold tabular-nums text-rose-600">
+                {(() => {
+                  const off = mode === 'preview' ? prev!.summary.total_offset ?? 0 : hist!.summary.total_offset ?? 0
+                  return off > 0 ? `-${off.toLocaleString()}` : <span className="text-gray-300">-</span>
+                })()}
+              </td>
+              <td className="px-3 py-2.5 text-right text-base font-extrabold tabular-nums text-brand-700 dark:text-brand-300 whitespace-nowrap">
+                {(mode === 'preview'
+                  ? prev!.summary.total_send ?? prev!.summary.total_price
+                  : hist!.summary.total_price - (hist!.summary.total_offset ?? 0)
+                ).toLocaleString()}원
+              </td>
+              <td colSpan={3} className="px-3 py-2.5 text-xs text-gray-500 whitespace-nowrap">
+                {mode === 'preview' ? '← 이번 달 통장으로 보낼 총액' : '← 검색 조건 전체 송금액'}
+              </td>
+            </tr>
+          )}
         </TBody>
       </TableShell>
 
@@ -573,11 +685,12 @@ export default function SettlementList() {
               💸 회수 대상 (중복지급 환수)
             </span>
             <span className="text-sm font-bold text-rose-700 dark:text-rose-300 tabular-nums whitespace-nowrap">
-              합계 {recovery.summary.total_amount.toLocaleString()}원 · {recovery.summary.count}명
+              남은 금액 {(recovery.summary.total_remaining ?? recovery.summary.total_amount).toLocaleString()}원 · {recovery.summary.count}명
             </span>
           </div>
           <p className="text-[11px] text-rose-500/90 mt-1 mb-2.5 max-w-[560px]">
-            정산하기 버튼 누락으로 6월분이 2회 지급된 사람들. 상담사 포인트는 건드리지 않고 <b>받아낼 금액만 기록</b>합니다. 받아낸 뒤 [회수완료]를 누르세요.
+            예전에 두 번 지급된 금액입니다. <b>정산하기를 누를 때마다 그 사람의 실지급액에서 자동으로 차감</b>되고,
+            남은 금액이 0원이 되면 이 목록에서 저절로 빠집니다. 따로 돌려받아 끝났을 때만 [회수완료]를 누르세요.
           </p>
           <div className="overflow-x-auto">
             <table className="text-sm border-collapse">
@@ -585,7 +698,9 @@ export default function SettlementList() {
                 <tr className="text-[11px] text-gray-500 border-b border-rose-100 dark:border-rose-800/60">
                   <th className="text-left font-medium py-1.5 pr-5">이름</th>
                   <th className="text-left font-medium py-1.5 pr-5">아이디</th>
-                  <th className="text-right font-medium py-1.5 pr-5">받아낼 금액</th>
+                  <th className="text-right font-medium py-1.5 pr-5">원래 금액</th>
+                  <th className="text-right font-medium py-1.5 pr-5">차감된 금액</th>
+                  <th className="text-right font-medium py-1.5 pr-5">남은 금액</th>
                   <th className="text-left font-medium py-1.5 pr-5">은행 / 계좌</th>
                   <th className="text-center font-medium py-1.5">처리</th>
                 </tr>
@@ -605,8 +720,14 @@ export default function SettlementList() {
                         r.mb_id || '-'
                       )}
                     </td>
-                    <td className="py-1.5 pr-5 text-right font-bold text-rose-600 dark:text-rose-400 tabular-nums whitespace-nowrap">
+                    <td className="py-1.5 pr-5 text-right text-gray-600 dark:text-gray-300 tabular-nums whitespace-nowrap">
                       {r.amount.toLocaleString()}원
+                    </td>
+                    <td className="py-1.5 pr-5 text-right text-gray-500 tabular-nums whitespace-nowrap">
+                      {(r.offset_total ?? 0) > 0 ? `-${r.offset_total.toLocaleString()}원` : '-'}
+                    </td>
+                    <td className="py-1.5 pr-5 text-right font-bold text-rose-600 dark:text-rose-400 tabular-nums whitespace-nowrap">
+                      {(r.remaining ?? r.amount).toLocaleString()}원
                     </td>
                     <td className="py-1.5 pr-5 text-xs text-gray-600 dark:text-gray-300 tabular-nums whitespace-nowrap">
                       {r.bank_account ? (
@@ -654,15 +775,44 @@ function StatusChip({ status, title }: { status: 'calculated' | 'paid' | 'voided
   )
 }
 
-function SumPill({ label, amount, highlight }: { label: string; amount: number; highlight?: boolean }) {
+function SumPill({ label, amount, highlight, tone }: { label: string; amount: number; highlight?: boolean; tone?: 'rose' }) {
+  const box = highlight
+    ? 'bg-brand-50 text-brand-700 border-brand-200'
+    : tone === 'rose'
+      ? 'bg-rose-50 text-rose-700 border-rose-200'
+      : 'bg-gray-50 text-gray-600 border-gray-200'
+  const dot = highlight ? 'bg-brand-500' : tone === 'rose' ? 'bg-rose-500' : 'bg-gray-400'
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border ${
-        highlight ? 'bg-brand-50 text-brand-700 border-brand-200' : 'bg-gray-50 text-gray-600 border-gray-200'
-      }`}
-    >
-      <span className={`w-1.5 h-1.5 rounded-full ${highlight ? 'bg-brand-500' : 'bg-gray-400'}`} />
+    <span className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border ${box}`}>
+      <span className={`w-1.5 h-1.5 rounded-full ${dot}`} />
       <span>{label}</span>
+      <span className={`tabular-nums ${highlight ? 'font-bold text-sm' : 'font-semibold'}`}>{amount.toLocaleString()}원</span>
+    </span>
+  )
+}
+
+/** 정산 진행 상황 칩 — 보냄(지급완료) / 남음(아직 정산하기 안 누름) 인원·금액 */
+function ProgressPill({
+  label,
+  count,
+  amount,
+  tone,
+}: {
+  label: string
+  count: number
+  amount: number
+  tone: 'emerald' | 'amber' | 'gray'
+}) {
+  const cls = {
+    emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    amber: 'bg-amber-50 text-amber-700 border-amber-300',
+    gray: 'bg-gray-50 text-gray-500 border-gray-200',
+  }[tone]
+  return (
+    <span className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border ${cls}`}>
+      <span>{label}</span>
+      <span className="font-semibold tabular-nums">{count}명</span>
+      <span className="opacity-50">·</span>
       <span className="font-semibold tabular-nums">{amount.toLocaleString()}원</span>
     </span>
   )

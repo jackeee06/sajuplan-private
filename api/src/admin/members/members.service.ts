@@ -1363,6 +1363,7 @@ export class MembersService {
     unsettled_earning: number;
     paid_settlement_count: number;
     has_data: boolean;
+    recovery_remaining: number;
     same_phone_active: { id: number; mb_id: string | null; name: string | null }[];
   }> {
     const rows = await this.sql<{ id: number; role: string; phone: string | null; name: string | null; mb_id: string | null; left_at: Date | null }[]>`
@@ -1380,6 +1381,14 @@ export class MembersService {
       SELECT count(*)::text AS c FROM settlement_monthly WHERE member_id = ${id} AND status = 'paid'
     `;
     const paidCount = Number(paidRows[0]?.c ?? 0);
+    // [2026-12-08] 중복지급 회수 잔액(정산에서 자동 상계 중) — 탈퇴하면 더 상계할 정산이 없으므로 화면이 경고.
+    const recRows = await this.sql<{ s: string }[]>`
+      SELECT COALESCE(SUM(r.amount - COALESCE((SELECT SUM(o.amount) FROM settlement_recovery_offset o
+                                                WHERE o.recovery_id = r.id), 0)), 0)::text AS s
+        FROM settlement_recovery r
+       WHERE r.member_id = ${id} AND r.resolved_at IS NULL
+    `;
+    const recoveryRemaining = Math.max(0, Number(recRows[0]?.s ?? 0));
     let samePhone: { id: number; mb_id: string | null; name: string | null }[] = [];
     const digits = (m.phone ?? '').replace(/[^0-9]/g, '');
     if (digits) {
@@ -1397,6 +1406,7 @@ export class MembersService {
       unsettled_earning: unsettled,
       paid_settlement_count: paidCount,
       has_data: unsettled > 0 || paidCount > 0,
+      recovery_remaining: recoveryRemaining,
       same_phone_active: samePhone,
     };
   }
