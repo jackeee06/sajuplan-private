@@ -428,7 +428,7 @@ export default function CounselorForm() {
     // 중복지급 회수 잔액 — 정산에서 자동 상계 중인데 탈퇴하면 더 차감할 정산이 없다.
     if (pre?.recovery_remaining && pre.recovery_remaining > 0) {
       msg +=
-        `\n\n💸 아직 돌려받지 못한 중복 지급액 ${pre.recovery_remaining.toLocaleString()}원이 남아 있습니다. ` +
+        `\n\n[중복 지급 회수] 아직 돌려받지 못한 중복 지급액 ${pre.recovery_remaining.toLocaleString()}원이 남아 있습니다. ` +
         `지금은 매달 정산금에서 자동으로 빼고 있는데, 탈퇴하면 더 뺄 정산이 없습니다.`
     }
     if (pre?.same_phone_active?.length) {

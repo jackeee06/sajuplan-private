@@ -427,7 +427,7 @@ export default function SettlementList() {
             tone={prev.summary.remaining_count > 0 ? 'amber' : 'gray'}
           />
           {prev.summary.remaining_count === 0 && prev.summary.sent_count > 0 && (
-            <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">✓ 이번 달 정산을 모두 마쳤습니다</span>
+            <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">이번 달 정산을 모두 마쳤습니다</span>
           )}
         </div>
       )}
